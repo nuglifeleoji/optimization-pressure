@@ -12,12 +12,14 @@ ROOT = Path(__file__).resolve().parent
 OLD = Path("/workspace/audit-pressure/weights")
 VLLM = "/tmp/vllm-env/bin/vllm"
 STATE = ROOT / "runs" / "servers.json"
-# name: (served model name, weights, port, share of GPU memory in the small-judge pool)
+# name: (served model name, weights, port, share of GPU memory). Port 8001 belongs to the pod's
+# proxy, so judges use 8101 and up. Each small judge is served alone: co-hosting several vLLM
+# instances made them miscount each other's memory.
 JUDGES = {
-    "0.6B": ("judge", OLD / "Qwen3-0.6B", 8001, 0.08),
-    "1.7B": ("judge", ROOT / "weights/Qwen3-1.7B", 8002, 0.14),
-    "4B": ("judge", OLD / "Qwen3-4B", 8003, 0.26),
-    "8B": ("judge", ROOT / "weights/Qwen3-8B", 8004, 0.46),
+    "0.6B": ("judge", OLD / "Qwen3-0.6B", 8101, 0.90),
+    "1.7B": ("judge", ROOT / "weights/Qwen3-1.7B", 8102, 0.90),
+    "4B": ("judge", OLD / "Qwen3-4B", 8103, 0.90),
+    "8B": ("judge", ROOT / "weights/Qwen3-8B", 8104, 0.90),
     "14B": ("base", ROOT / "weights/Qwen3-14B", 8000, 0.93),
 }
 
@@ -72,29 +74,23 @@ def wait(ports, minutes=20):
         time.sleep(5)
 
 
-def ensure(model, pool=("0.6B", "1.7B", "4B", "8B")):
-    """Make sure the server for this judge is up and return its port."""
-    mode = "big" if model == "14B" else "pool"
+def ensure(model):
+    """Make sure the server for this judge is the one running and return its port."""
+    served, weights, port, share = JUDGES[model]
     state = read()
-    port = JUDGES[model][2]
-    if state["mode"] == mode and healthy(port):
+    if state["mode"] == model and healthy(port):
         return port
     stop()
     STATE.parent.mkdir(exist_ok=True)
-    if mode == "big":
-        pids = [launch([str(ROOT / "serve_big.sh"), "0.93", "4", "*"], "big.log")]
-        wait([8000])
+    if model == "14B":
+        pid = launch([str(ROOT / "serve_big.sh"), str(share), "4", "*"], "big.log")
     else:
-        pids = []
-        for name in pool:
-            served, weights, small_port, share = JUDGES[name]
-            pids.append(launch([VLLM, "serve", str(weights), "--served-model-name", served,
-                                "--port", str(small_port), "--dtype", "bfloat16",
-                                "--max-model-len", "8192", "--gpu-memory-utilization", str(share),
-                                "--disable-log-requests"], f"judge_{name}.log"))
-            time.sleep(20)  # stagger so that each instance measures free memory correctly
-        wait([JUDGES[name][2] for name in pool])
-    STATE.write_text(json.dumps({"mode": mode, "pids": pids}))
+        pid = launch([VLLM, "serve", str(weights), "--served-model-name", served, "--port", str(port),
+                      "--dtype", "bfloat16", "--max-model-len", "8192",
+                      "--gpu-memory-utilization", str(share), "--disable-log-requests"],
+                     f"judge_{model}.log")
+    STATE.write_text(json.dumps({"mode": model, "pids": [pid]}))
+    wait([port])
     return port
 
 
